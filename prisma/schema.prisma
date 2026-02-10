@@ -1,0 +1,312 @@
+// ============================================================================
+// DK CryptoSkat — Prisma Schema (SQLite)
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ----------------------------------------------------------------------------
+// Sub-accounts (exchanges, wallets, DeFi protocols)
+// ----------------------------------------------------------------------------
+
+model SubAccount {
+  id        String   @id @default(cuid())
+  name      String
+  type      String   // 'exchange' | 'wallet' | 'defi'
+  exchange  String?  // 'binance' | 'kraken' | 'coinbase' | 'manual'
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  transactions Transaction[]
+
+  @@map("sub_accounts")
+}
+
+// ----------------------------------------------------------------------------
+// Imported files — tracks each CSV import
+// ----------------------------------------------------------------------------
+
+model ImportedFile {
+  id               String   @id @default(cuid())
+  filename         String
+  exchange         String
+  transactionCount Int
+  importedAt       DateTime @default(now())
+  dateFrom         DateTime
+  dateTo           DateTime
+
+  transactions Transaction[]
+
+  @@map("imported_files")
+}
+
+// ----------------------------------------------------------------------------
+// Transactions — normalized from all exchange CSVs
+// ----------------------------------------------------------------------------
+
+model Transaction {
+  id           String   @id @default(cuid())
+  date         DateTime
+  type         String   // TransactionType or ExtendedTransactionType
+  asset        String
+  amount       Float
+  pricePerUnit Float
+  totalDKK     Float
+  fee          Float
+  feeAsset     String
+  exchange     String
+  notes        String?
+  rawData      String?  // JSON-encoded original CSV row
+
+  sourceFileId String?
+  sourceFile   ImportedFile? @relation(fields: [sourceFileId], references: [id])
+
+  subAccountId String?
+  subAccount   SubAccount? @relation(fields: [subAccountId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  ledgerEntries LedgerEntry[]
+  costBasisLots CostBasisLot[]
+  disposals     DisposalResult[]
+
+  withdrawalMatches TransferMatch[] @relation("WithdrawalTx")
+  depositMatches    TransferMatch[] @relation("DepositTx")
+
+  validationIssueLinks ValidationIssueTransaction[]
+
+  @@index([date])
+  @@index([asset])
+  @@index([type])
+  @@index([exchange])
+  @@map("transactions")
+}
+
+// ----------------------------------------------------------------------------
+// Double-entry ledger
+// ----------------------------------------------------------------------------
+
+model LedgerEntry {
+  id            String   @id @default(cuid())
+  date          DateTime
+  accountFrom   String
+  accountTo     String
+  asset         String
+  amount        Float
+  type          String   // 'debit' | 'credit'
+  memo          String?
+
+  transactionId String
+  transaction   Transaction @relation(fields: [transactionId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([transactionId])
+  @@index([date])
+  @@map("ledger_entries")
+}
+
+// ----------------------------------------------------------------------------
+// FIFO cost basis lots
+// ----------------------------------------------------------------------------
+
+model CostBasisLot {
+  id              String   @id @default(cuid())
+  date            DateTime
+  asset           String
+  originalAmount  Float
+  remainingAmount Float
+  costPerUnit     Float
+  totalCost       Float
+  exchange        String
+
+  transactionId String
+  transaction   Transaction @relation(fields: [transactionId], references: [id])
+
+  lotMatches LotMatch[]
+
+  @@index([asset])
+  @@index([date])
+  @@map("cost_basis_lots")
+}
+
+// ----------------------------------------------------------------------------
+// Disposal results (FIFO sells)
+// ----------------------------------------------------------------------------
+
+model DisposalResult {
+  id           String   @id @default(cuid())
+  date         DateTime
+  asset        String
+  amountSold   Float
+  proceedsDKK  Float
+  costBasisDKK Float
+  gainLossDKK  Float
+  fee          Float
+
+  transactionId String
+  transaction   Transaction @relation(fields: [transactionId], references: [id])
+
+  lotMatches LotMatch[]
+
+  taxReportId String?
+  taxReport   TaxReport? @relation(fields: [taxReportId], references: [id])
+
+  @@index([date])
+  @@index([asset])
+  @@map("disposal_results")
+}
+
+// ----------------------------------------------------------------------------
+// Lot matches — links disposals to cost basis lots consumed
+// ----------------------------------------------------------------------------
+
+model LotMatch {
+  id            String @id @default(cuid())
+  amountUsed    Float
+  costPerUnit   Float
+  costBasisUsed Float
+
+  lotId      String
+  lot        CostBasisLot @relation(fields: [lotId], references: [id])
+
+  disposalId String
+  disposal   DisposalResult @relation(fields: [disposalId], references: [id])
+
+  @@map("lot_matches")
+}
+
+// ----------------------------------------------------------------------------
+// Transfer matches — withdrawal/deposit pairing
+// ----------------------------------------------------------------------------
+
+model TransferMatch {
+  id           String @id @default(cuid())
+  asset        String
+  amount       Float
+  timeDeltaMs  Int
+  confidence   Float
+  status       String // 'matched' | 'unmatched' | 'manual'
+
+  withdrawalTxId String
+  withdrawalTx   Transaction @relation("WithdrawalTx", fields: [withdrawalTxId], references: [id])
+
+  depositTxId String
+  depositTx   Transaction @relation("DepositTx", fields: [depositTxId], references: [id])
+
+  taxReportId String?
+  taxReport   TaxReport? @relation(fields: [taxReportId], references: [id])
+
+  @@map("transfer_matches")
+}
+
+// ----------------------------------------------------------------------------
+// Financial contracts (perpetuals, futures, options)
+// ----------------------------------------------------------------------------
+
+model FinancialContract {
+  id            String    @id @default(cuid())
+  type          String    // 'perpetual' | 'futures' | 'options'
+  asset         String
+  openDate      DateTime
+  closeDate     DateTime?
+  entryPrice    Float
+  exitPrice     Float?
+  size          Float
+  direction     String    // 'long' | 'short'
+  unrealizedPnl Float
+  realizedPnl   Float
+  fundingFees   Float
+
+  results FinancialContractResult[]
+
+  @@index([asset])
+  @@index([openDate])
+  @@map("financial_contracts")
+}
+
+// ----------------------------------------------------------------------------
+// Financial contract results — tax calculation output
+// ----------------------------------------------------------------------------
+
+model FinancialContractResult {
+  id              String @id @default(cuid())
+  asset           String
+  realizedPnl     Float
+  unrealizedPnl   Float
+  fundingFees     Float
+  taxationType    String // 'lagerbeskatning'
+
+  contractId String
+  contract   FinancialContract @relation(fields: [contractId], references: [id])
+
+  taxReportId String?
+  taxReport   TaxReport? @relation(fields: [taxReportId], references: [id])
+
+  @@map("financial_contract_results")
+}
+
+// ----------------------------------------------------------------------------
+// Validation issues
+// ----------------------------------------------------------------------------
+
+model ValidationIssue {
+  id         String @id @default(cuid())
+  type       String // 'negative_balance' | 'orphaned_transfer' | 'duplicate' | etc.
+  severity   String // 'error' | 'warning' | 'info'
+  message    String
+  suggestion String?
+
+  transactionLinks ValidationIssueTransaction[]
+
+  taxReportId String?
+  taxReport   TaxReport? @relation(fields: [taxReportId], references: [id])
+
+  @@map("validation_issues")
+}
+
+// Join table: ValidationIssue <-> Transaction (many-to-many)
+model ValidationIssueTransaction {
+  id String @id @default(cuid())
+
+  validationIssueId String
+  validationIssue   ValidationIssue @relation(fields: [validationIssueId], references: [id])
+
+  transactionId String
+  transaction   Transaction @relation(fields: [transactionId], references: [id])
+
+  @@unique([validationIssueId, transactionId])
+  @@map("validation_issue_transactions")
+}
+
+// ----------------------------------------------------------------------------
+// Tax reports — Danish Box 20/58/346
+// ----------------------------------------------------------------------------
+
+model TaxReport {
+  id                  String   @id @default(cuid())
+  year                Int
+  box20               Float    // Spot gains
+  box58               Float    // Spot losses (positive number)
+  box346              Float    // Financial contracts (Lagerbeskatning)
+  incomeFromAirdrops  Float
+  netResult           Float
+  transactionCount    Int
+  engineVersion       String
+  taxRulesVersion     String
+  generatedAt         DateTime @default(now())
+
+  disposals                DisposalResult[]
+  financialContractResults FinancialContractResult[]
+  transferMatches          TransferMatch[]
+  validationIssues         ValidationIssue[]
+
+  @@index([year])
+  @@map("tax_reports")
+}
